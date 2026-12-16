@@ -1233,6 +1233,26 @@ The simulator (`runcue-sim`) needs to be updated for the new stateless API and e
 
 ---
 
+## Phase 13: Runtime Limits ✓ (0.4.0)
+
+**Goal**: Let a caller apply limits it learns while work runs (response headers, a 429's `Retry-After`, a plan reported by the API), and route work to services named by the data. Requested by hildy's scheduler path (hildy `docs/design/limits.md` §4.3, R1–R6). Still no built-in retry: these are the means for the caller's own retry decision.
+
+### Tasks
+
+- [x] R1 `cue.limit(name, rate=, concurrent=)`: update a service in place, keeping running work and recent requests
+- [x] R2 `cue.pause(name, until)`: hold a service; `debug_blocked` reports `paused`; timeouts ignore held work
+- [x] R3 `submit(..., not_before=)`: hold one work item; timeouts ignore it until the time passes
+- [x] R4 `uses` as a list (wait for every service) or a callable; `submit(..., uses=)`; `cue.service_default()` creates unknown names
+- [x] R5 rate strings `1/10s`, `0.5/s`, `N/day`
+- [x] R6 `debug_blocked` no longer raises on a full service
+- [x] The stall clock does not run while nothing is pending (work submitted to an idle cue was failed at once)
+
+### Tests
+
+`test_rate_strings.py`, `test_runtime_limits.py`, `test_not_before.py`, `test_service_routing.py`, `test_debug_blocked.py`, and an idle-stall case in `test_pending_timeout.py`.
+
+---
+
 ## Milestones
 
 | Milestone | Phases | Capability |
@@ -1242,6 +1262,7 @@ The simulator (`runcue-sim`) needs to be updated for the new stateless API and e
 | **M3: Observable** | 6-7 | Callbacks, priority |
 | **M4: Complete** | 8 | Polished, documented |
 | **M5: Simulator** | 9-12 | Interactive testing tool |
+| **M6: Runtime limits** | 13 | Limits learned at runtime, pauses, per-item holds, services on demand |
 
 ---
 

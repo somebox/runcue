@@ -31,6 +31,8 @@ class WorkUnit:
     result: dict[str, Any] | None = None
     error: str | None = None
     attempt: int = 1
+    services: list[str] = field(default_factory=list)  # Resolved at submit
+    not_before: float | None = None  # Unix time before which it is not dispatched
 
 
 @dataclass
@@ -38,7 +40,9 @@ class TaskType:
     """Defines how to dispatch a category of work."""
 
     name: str
-    service: str | None = None  # Service this task uses (single)
+    # Service(s) this task uses: a name, a list of names, or a callable
+    # (work -> name or list of names), as given to Cue.task(uses=...)
+    service: Any = None
     handler: Any = None
     retry: int = 1  # Max attempts
 

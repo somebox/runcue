@@ -309,3 +309,30 @@ async def test_stall_timeout_fails_all_pending():
     # All 3 should have failed due to stall
     assert len(failures) == 3
     assert all(is_timeout for _, is_timeout in failures)
+
+
+@pytest.mark.asyncio
+async def test_stall_clock_does_not_run_while_idle():
+    """Work submitted to an idle cue is not failed for the idle time."""
+    failures = []
+    done = []
+
+    cue = runcue.Cue(stall_timeout=0.1)
+
+    @cue.task("work")
+    def handler(work):
+        done.append(work.id)
+        return {}
+
+    @cue.on_failure
+    def on_fail(work, error):
+        failures.append(str(error))
+
+    cue.start()
+    await asyncio.sleep(0.2)  # Idle for longer than stall_timeout
+    await cue.submit("work", params={})
+    await asyncio.sleep(0.05)
+    await cue.stop()
+
+    assert failures == []
+    assert len(done) == 1
