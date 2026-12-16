@@ -54,6 +54,8 @@ retry decision.
 - Work submitted to an idle cue after more than `stall_timeout` seconds was
   failed at once, because the stall clock kept running while nothing was
   pending.
+- CI runs on `ubuntu-24.04` instead of `ubuntu-latest`, which is now Ubuntu
+  26.04 and has no Python 3.9 for `actions/setup-python`.
 
 ## [0.3.0] - 2026-02-13
 
