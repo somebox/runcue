@@ -39,6 +39,8 @@ def _timestamp(value: float | datetime, what: str) -> float:
         return value.timestamp()
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError(f"{what} must be a Unix timestamp or a datetime, not {value!r}")
+    if not math.isfinite(value):
+        raise ValueError(f"{what} must be a finite time, not {value!r}")
     if value < _MIN_TIMESTAMP:
         raise ValueError(
             f"{what}={value!r} looks like a duration; pass an absolute time, "
@@ -150,10 +152,6 @@ class Cue:
         self._last_progress_at: float = 0.0  # Set when orchestrator starts
         self._stall_warned: bool = False  # Only warn once per stall
 
-        # Last time each pending work item was seen held (not_before or a
-        # paused service); its pending clock restarts from there.
-        self._held_seen: dict[str, float] = {}
-
         # In-memory work storage
         self._queue: list[WorkUnit] = []              # Pending work
         self._active: dict[str, WorkUnit] = {}        # Running work
@@ -206,6 +204,7 @@ class Cue:
             "rate_window": rate_window,
             "concurrent": concurrent,
             "paused_until": None,
+            "pause_ended_at": None,  # End of the last pause that is over
         }
 
         # Initialize tracking structures
@@ -294,7 +293,18 @@ class Cue:
                     cue.pause("search", time.time() + error.retry_after)
         """
         paused_until = None if until is None else _timestamp(until, "until")
-        self._get_or_create_service(name)["paused_until"] = paused_until
+        service = self._get_or_create_service(name)
+        now = time.time()
+        if paused_until is not None and paused_until <= now:
+            paused_until = None  # A time already past ends the pause
+        previous = service["paused_until"]
+        if previous is not None and (paused_until is None or previous <= now):
+            # The previous pause is over: it ended at its own time, or now if
+            # this call cuts it short. Timeouts count held work from here.
+            ended = min(previous, now)
+            last = service["pause_ended_at"]
+            service["pause_ended_at"] = ended if last is None else max(last, ended)
+        service["paused_until"] = paused_until
 
     def _get_or_create_service(self, name: str) -> dict:
         """Return a service, creating it from service_default() if that is set."""
@@ -682,22 +692,15 @@ class Cue:
         timed_out = []
         remaining = []
         
-        held_seen: dict[str, float] = {}
-        
         for work in self._queue:
             # Work held on purpose (not_before, a paused service) is not
-            # stuck; its pending clock restarts when the hold ends.
+            # stuck; its pending clock starts when the hold ends.
             if self._is_held(work, now):
-                held_seen[work.id] = now
                 remaining.append(work)
                 continue
             
-            started = work.created_at
-            if work.not_before is not None:
-                started = max(started, work.not_before)
-            if work.id in self._held_seen:
-                started = max(started, self._held_seen[work.id])
-                held_seen[work.id] = self._held_seen[work.id]
+            released = self._hold_ended_at(work, now)
+            started = work.created_at if released is None else released
             pending_time = now - started
             
             # Check for timeout first
@@ -716,7 +719,6 @@ class Cue:
         
         # Update queue
         self._queue = remaining
-        self._held_seen = held_seen
         
         # Fail timed-out work
         for work, pending_time in timed_out:
@@ -761,7 +763,9 @@ class Cue:
         
         Only work that could run counts: work held on purpose (not_before, a
         paused service) is left alone, and while no other work is pending the
-        clock does not run, so it starts when work begins to wait.
+        clock does not run, so it starts when work begins to wait. Work
+        released from a hold during a stall gets its own stall_timeout,
+        counted from its release.
         """
         now = time.time()
         waiting = [work for work in self._queue if not self._is_held(work, now)]
@@ -776,11 +780,19 @@ class Cue:
         
         # Check for stall timeout first
         if self._stall_timeout is not None and seconds_since_progress > self._stall_timeout:
-            # Fail all pending work that is not held
+            # Fail the work that has waited, not held, for longer than the
+            # limit: since the last progress, or since its hold ended.
+            stalled = []
             for work in waiting:
+                released = self._hold_ended_at(work, now)
+                since = self._last_progress_at if released is None else max(self._last_progress_at, released)
+                if now - since > self._stall_timeout:
+                    stalled.append((work, now - since))
+            
+            for work, stalled_for in stalled:
                 work.state = WorkState.FAILED
                 work.completed_at = now
-                work.error = f"Stall timeout: no progress for {seconds_since_progress:.1f}s (limit: {self._stall_timeout}s)"
+                work.error = f"Stall timeout: no progress for {stalled_for:.1f}s (limit: {self._stall_timeout}s)"
                 self._completed[work.id] = work
                 
                 if self._on_failure_callback:
@@ -790,7 +802,7 @@ class Cue:
                     except Exception:
                         pass
             
-            failed = {work.id for work in waiting}
+            failed = {work.id for work, _ in stalled}
             self._queue = [work for work in self._queue if work.id not in failed]
             return
         
@@ -927,6 +939,27 @@ class Cue:
             if paused_until is not None and now < paused_until:
                 return True
         return False
+    
+    def _hold_ended_at(self, work: WorkUnit, now: float) -> float | None:
+        """
+        When work's most recent hold ended: its not_before, or the end of a
+        pause on one of its services. None if it was never held.
+
+        Taken from the times set by submit() and pause(), not from what the
+        orchestrator happened to see, so it holds across stop() and start().
+        """
+        ends = [work.not_before]
+        for name in work.services:
+            service = self._services.get(name)
+            if service is None:
+                continue
+            ends.append(service.get("pause_ended_at"))
+            paused_until = service.get("paused_until")
+            if paused_until is not None and paused_until <= now:
+                ends.append(paused_until)  # Expired on its own
+        # A hold that ended before the work was submitted did not hold it
+        held = [end for end in ends if end is not None and work.created_at < end <= now]
+        return max(held) if held else None
     
     def _release_services(self, work: WorkUnit) -> None:
         """Free the slots a work item held in each of its services."""

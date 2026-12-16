@@ -705,7 +705,7 @@ The key difference:
 - `pending_timeout` fails work based on how long it's been **queued**
 - `stall_timeout` fails work based on how long since **any work completed**
 
-Neither counts work held on purpose by `pause()` or `not_before`; its clock starts when the hold ends. The stall clock also does not run while nothing is pending. Work waiting for a rate window still counts, so set `stall_timeout` longer than your slowest window (a `N/day` service waits up to a day).
+Neither counts work held on purpose by `pause()` or `not_before`; its clocks start when the hold ends (when the pause time passes, or when `pause()` cuts it short), even if the cue was stopped then. Work released during a stall gets its own full `stall_timeout`. The stall clock also does not run while nothing is pending. Work waiting for a rate window still counts, so set `stall_timeout` longer than your slowest window (a `N/day` service waits up to a day).
 
 For batch processing (like the mandelbrot example), use `stall_timeout` - work legitimately waits in queue while earlier tiles compute.
 

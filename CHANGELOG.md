@@ -22,6 +22,8 @@ retry decision.
   is not affected. `debug_blocked()` reports such work as `paused`.
 - `submit(..., not_before=)` holds one work item until a time. `is_ready` is
   not called for it until then. `WorkUnit.not_before` holds the time.
+  `pause()` and `not_before` refuse NaN, infinity, and small numbers that look
+  like a duration.
 - `uses` may be a list of services: the work waits until every one has room,
   and counts against each. This models nested limits, such as
   `uses=["firecrawl:scrape", "firecrawl"]`.
@@ -39,8 +41,10 @@ retry decision.
 
 - `pending_timeout`, `pending_warn_after`, `stall_timeout` and
   `stall_warn_after` ignore work held by `not_before` or a paused service. Its
-  pending clock starts when the hold ends, and a stall fails only work that is
-  not held. The count passed to `on_stall_warning` is of work that is not held.
+  pending clock starts when the hold ends, even if the cue was stopped then. A
+  stall fails only work that is not held, and work released during a stall
+  gets its own `stall_timeout` from its release. The count passed to
+  `on_stall_warning` is of work that is not held.
 - `debug_blocked()` reports `not_before` and `paused`, and its `service_full`
   details say whether the concurrency or the rate limit is reached.
 - `task(uses=)` accepts a name not yet registered when `service_default()` is

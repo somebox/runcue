@@ -305,7 +305,7 @@ In-memory tracking per service:
 
 A request is counted when it is dispatched, before the handler runs, in every service the work uses. When work completes, release its slot in each.
 
-Work held on purpose, by `not_before` or a paused service, is not stuck: `pending_timeout` and `stall_timeout` ignore it, and its pending clock starts when the hold ends. The stall clock runs only while some work is pending and not held.
+Work held on purpose, by `not_before` or a paused service, is not stuck: `pending_timeout` and `stall_timeout` ignore it. The hold ends at `not_before`, at the pause time, or when `pause()` cuts the pause short; runcue records that time rather than watching for it, so it is right across `stop()` and `start()`. The pending clock starts when the hold ends. The stall clock runs only while some work is pending and not held, and a stall fails only work that has waited, not held, for longer than `stall_timeout`: work released during a stall counts from its release. Times must be finite: NaN or infinity raises `ValueError`.
 
 ---
 

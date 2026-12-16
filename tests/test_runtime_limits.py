@@ -338,6 +338,98 @@ class TestPause:
         assert failures == ["b"]
         assert (await cue.get(a_id)).state == runcue.WorkState.PENDING
 
+    async def test_pending_clock_starts_at_pause_end_while_stopped(self):
+        """A pause that expires while the cue is stopped still restarts the pending clock."""
+        cue = runcue.Cue(pending_timeout=0.2)
+        cue.service("api")
+        failures = []
+
+        @cue.task("call", uses="api")
+        def call(work):
+            return {}
+
+        cue.is_ready(lambda work: False)
+        cue.on_failure(lambda work, error: failures.append(work.id))
+        cue.pause("api", time.time() + 0.3)
+        await cue.submit("call")
+        await asyncio.sleep(0.35)  # The pause ends before the cue starts
+
+        cue.start()
+        await asyncio.sleep(0.05)
+        assert failures == []  # Pending 0.1s since the pause ended, not 0.4s
+        await asyncio.sleep(0.25)
+        assert len(failures) == 1
+        await cue.stop()
+
+    async def test_pending_clock_starts_when_pause_is_cut_short(self):
+        """pause(name, None) ends the hold at that moment, seen or not."""
+        cue = runcue.Cue(pending_timeout=0.2)
+        cue.service("api")
+        failures = []
+
+        @cue.task("call", uses="api")
+        def call(work):
+            return {}
+
+        cue.is_ready(lambda work: False)
+        cue.on_failure(lambda work, error: failures.append(work.id))
+        cue.pause("api", time.time() + 100)
+        await cue.submit("call")
+        await asyncio.sleep(0.3)
+        cue.pause("api", None)
+
+        cue.start()
+        await asyncio.sleep(0.05)
+        assert failures == []
+        await asyncio.sleep(0.25)
+        assert len(failures) == 1
+        await cue.stop()
+
+    async def test_stall_gives_released_work_its_own_clock(self):
+        """Work released during a stall is not failed with the work that stalled."""
+        cue = runcue.Cue(stall_timeout=0.25)
+        cue.service("held")
+        cue.service("free")
+        failures = []
+
+        @cue.task("a", uses="free")
+        def a(work):
+            return {}
+
+        @cue.task("b", uses="held")
+        def b(work):
+            return {}
+
+        cue.is_ready(lambda work: False)
+        cue.on_failure(lambda work, error: failures.append(work.task))
+        cue.pause("held", time.time() + 0.2)
+        cue.start()
+        await cue.submit("a")
+        await cue.submit("b")
+
+        await asyncio.sleep(0.32)
+        assert failures == ["a"]  # b has waited only since 0.2
+        await asyncio.sleep(0.28)
+        assert failures == ["a", "b"]
+        await cue.stop()
+
+    def test_non_finite_time_is_an_error(self):
+        """An infinite or NaN time is refused rather than holding forever or never."""
+        cue = runcue.Cue()
+        cue.service("api")
+        for bad in (float("inf"), float("nan")):
+            with pytest.raises(ValueError, match="finite"):
+                cue.pause("api", bad)
+
+    def test_past_time_ends_pause(self):
+        """A time already past ends the pause, as None does."""
+        cue = runcue.Cue()
+        cue.service("api")
+        cue.pause("api", time.time() + 100)
+        cue.pause("api", time.time() - 1)
+        assert cue._services["api"]["paused_until"] is None
+        assert cue._can_dispatch("api")
+
     def test_unknown_service_is_an_error(self):
         """pause() on an unregistered name raises without service_default()."""
         with pytest.raises(ValueError, match="Unknown service"):

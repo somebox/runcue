@@ -111,6 +111,31 @@ class TestNotBefore:
         assert failures == []
         assert "x" in started
 
+    async def test_stall_gives_released_work_its_own_clock(self):
+        """Work whose not_before passes during a stall gets its own stall_timeout."""
+        cue, started = simple_cue(stall_timeout=0.25)
+        failures = []
+        cue.is_ready(lambda work: False)
+        cue.on_failure(lambda work, error: failures.append(work.params["name"]))
+        begin = time.time()
+        cue.start()
+        await cue.submit("call", params={"name": "a"})
+        await cue.submit("call", params={"name": "b"}, not_before=begin + 0.2)
+
+        await asyncio.sleep(0.32)
+        assert failures == ["a"]
+        await asyncio.sleep(0.28)
+        assert failures == ["a", "b"]
+        await cue.stop()
+
+    async def test_non_finite_time_is_an_error(self):
+        """NaN or infinity would disable the hold or make it permanent."""
+        cue, _ = simple_cue()
+        for bad in (float("nan"), float("inf")):
+            with pytest.raises(ValueError, match="finite"):
+                await cue.submit("call", not_before=bad)
+        assert cue._queue == []
+
     async def test_duration_instead_of_time_is_an_error(self):
         """A small number is a duration passed by mistake."""
         cue, _ = simple_cue()
