@@ -4,12 +4,64 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import math
+import re
 import time
 import uuid
-from collections.abc import Callable
-from typing import Any
+from collections.abc import Callable, Iterable
+from datetime import datetime
+from typing import Any, Union
 
 from runcue.models import PriorityContext, TaskType, WorkState, WorkUnit
+
+# What a task or a work item may name as its services: one name, a list of
+# names, or a callable that takes the work and returns either.
+ServiceNames = Union[str, Iterable[str], None]
+UsesSpec = Union[ServiceNames, Callable[[WorkUnit], ServiceNames]]
+
+_UNIT_SECONDS = {
+    "s": 1, "sec": 1, "secs": 1, "second": 1, "seconds": 1,
+    "m": 60, "min": 60, "mins": 60, "minute": 60, "minutes": 60,
+    "h": 3600, "hr": 3600, "hrs": 3600, "hour": 3600, "hours": 3600,
+    "d": 86400, "day": 86400, "days": 86400,
+}
+_WINDOW_RE = re.compile(r"(\d+(?:\.\d+)?)?\s*([a-z]+)")
+_RATE_FORMS = "Use 'N/sec', 'N/min', 'N/hour', 'N/day', or a window like 'N/10s'."
+
+# Times before this (September 2001) are taken to be durations passed by
+# mistake, not Unix timestamps.
+_MIN_TIMESTAMP = 1_000_000_000
+
+
+def _timestamp(value: float | datetime, what: str) -> float:
+    """Turn a Unix timestamp or a datetime into a Unix timestamp."""
+    if isinstance(value, datetime):
+        return value.timestamp()
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{what} must be a Unix timestamp or a datetime, not {value!r}")
+    if value < _MIN_TIMESTAMP:
+        raise ValueError(
+            f"{what}={value!r} looks like a duration; pass an absolute time, "
+            f"such as time.time() + {value!r}"
+        )
+    return float(value)
+
+
+def _as_names(names: ServiceNames) -> list[str]:
+    """Turn None, one name or several names into a list without repeats."""
+    if names is None:
+        return []
+    if isinstance(names, str):
+        return [names]
+    if not isinstance(names, Iterable):
+        raise TypeError(f"Expected a service name or a list of names, not {names!r}")
+    result: list[str] = []
+    for name in names:
+        if not isinstance(name, str):
+            raise TypeError(f"A service name must be a string, not {name!r}")
+        if name not in result:
+            result.append(name)
+    return result
 
 
 class Cue:
@@ -77,7 +129,9 @@ class Cue:
         # Task and service definitions
         self._tasks: dict[str, TaskType] = {}
         self._services: dict[str, dict] = {}
-        
+        # Limits for services created on demand (None: unknown names are errors)
+        self._service_default: dict | None = None
+
         # Callbacks
         self._is_ready_callback: Callable | None = None
         self._is_stale_callback: Callable | None = None
@@ -95,13 +149,17 @@ class Cue:
         # Track progress for stall detection
         self._last_progress_at: float = 0.0  # Set when orchestrator starts
         self._stall_warned: bool = False  # Only warn once per stall
-        
+
+        # Last time each pending work item was seen held (not_before or a
+        # paused service); its pending clock restarts from there.
+        self._held_seen: dict[str, float] = {}
+
         # In-memory work storage
         self._queue: list[WorkUnit] = []              # Pending work
         self._active: dict[str, WorkUnit] = {}        # Running work
         self._completed: dict[str, WorkUnit] = {}     # Completed/failed/cancelled
-        
-        # Rate limit tracking (to be implemented in Phase 3)
+
+        # Per service: running work ids, and dispatch times in the rate window
         self._service_active: dict[str, set[str]] = {}
         self._service_requests: dict[str, list[float]] = {}
         
@@ -124,49 +182,166 @@ class Cue:
         
         Args:
             name: Unique service identifier.
-            rate: Rate limit string, e.g., "60/min", "1000/hour", "10/sec".
+            rate: Rate limit string, e.g., "60/min", "1000/hour", "10/sec",
+                  "500/day", "1/10s", "0.5/s".
             concurrent: Maximum simultaneous requests.
-        
+
+        Calling service() again for the same name replaces it and resets its
+        tracking (running work and recent requests). To change limits while
+        work runs, use limit().
+
         Example:
             cue.service("openai", rate="60/min", concurrent=5)
             cue.service("local", concurrent=4)  # No rate limit
         """
         rate_limit = None
         rate_window = None
-        
+
         if rate:
             rate_limit, rate_window = self._parse_rate(rate)
-        
+
         self._services[name] = {
             "name": name,
             "rate_limit": rate_limit,
             "rate_window": rate_window,
             "concurrent": concurrent,
+            "paused_until": None,
         }
-        
+
         # Initialize tracking structures
         self._service_active[name] = set()
         self._service_requests[name] = []
-    
-    def _parse_rate(self, rate: str) -> tuple[int, int]:
-        """Parse rate string like '60/min' into (count, seconds)."""
+
+    def service_default(
+        self,
+        *,
+        rate: str | None = None,
+        concurrent: int | None = None,
+    ) -> None:
+        """
+        Create services on demand, with these limits, for names not registered.
+
+        Once set, a task or a work item may name any service: an unknown name
+        is created the first time it is used, with these limits, and limit()
+        and pause() accept it too. Without it, an unknown name is an error.
+        Both arguments may be None, which accepts any name with no limits.
+
+        Example:
+            cue.service_default(rate="1/s", concurrent=2)
+
+            @cue.task("fetch", uses=lambda work: f"direct:{work.params['host']}")
+            def fetch(work): ...
+        """
+        if rate:
+            self._parse_rate(rate)  # Fail now, not at first use
+        self._service_default = {"rate": rate, "concurrent": concurrent}
+
+    def limit(
+        self,
+        name: str,
+        *,
+        rate: str | None = None,
+        concurrent: int | None = None,
+    ) -> None:
+        """
+        Change a service's limits in place, while work runs.
+
+        Unlike calling service() again, this keeps the service's running work
+        and its recent requests, so the new limits count work already sent.
+        An argument left as None keeps its current value. Lowering
+        `concurrent` below the number running lets that work finish and
+        dispatches nothing new until the count falls below the limit. Requests
+        are kept only for the current window, so a longer new window counts
+        only those sent within the old one.
+
+        Args:
+            name: A registered service, or any name if service_default() is set.
+            rate: New rate limit string (see service()).
+            concurrent: New maximum simultaneous requests.
+
+        Example:
+            @cue.on_complete
+            def learn(work, result, duration):
+                if result.get("limit"):
+                    cue.limit("search", rate=f"{result['limit']}/min")
+        """
+        parsed = self._parse_rate(rate) if rate else None
+        service = self._get_or_create_service(name)
+        if parsed is not None:
+            service["rate_limit"], service["rate_window"] = parsed
+        if concurrent is not None:
+            service["concurrent"] = concurrent
+
+    def pause(self, name: str, until: float | datetime | None) -> None:
+        """
+        Dispatch nothing that uses this service until a given time.
+
+        Work already running is not affected. Pending work that uses the
+        service waits, and pending_timeout and stall_timeout do not count the
+        time it waits; debug_blocked() reports it as 'paused'.
+
+        Calling pause() again replaces the time, so pass the later one when
+        two holds overlap. None, or a time already past, ends the pause.
+
+        Args:
+            name: A registered service, or any name if service_default() is set.
+            until: Unix timestamp (as from time.time()) or a datetime.
+
+        Example:
+            @cue.on_failure
+            def on_failure(work, error):
+                if getattr(error, "retry_after", None):
+                    cue.pause("search", time.time() + error.retry_after)
+        """
+        paused_until = None if until is None else _timestamp(until, "until")
+        self._get_or_create_service(name)["paused_until"] = paused_until
+
+    def _get_or_create_service(self, name: str) -> dict:
+        """Return a service, creating it from service_default() if that is set."""
+        service = self._services.get(name)
+        if service is None:
+            if self._service_default is None:
+                raise ValueError(
+                    f"Unknown service: {name}. Register it with service(), "
+                    "or call service_default() to create services on demand."
+                )
+            self.service(name, **self._service_default)
+            service = self._services[name]
+        return service
+
+    def _parse_rate(self, rate: str) -> tuple[int, float]:
+        """
+        Parse a rate string into (count, window in seconds).
+
+        Accepts a count per unit ("60/min", "10/sec", "1000/hour", "500/day"),
+        a window with a multiplier ("1/10s", "5/2min"), and a fractional count
+        ("0.5/s"). A fractional count is spread evenly over the window:
+        "0.5/s" allows one request every 2 s, "2.5/s" one every 0.4 s.
+        """
         parts = rate.split("/")
         if len(parts) != 2:
-            raise ValueError(f"Invalid rate format: {rate}. Use 'N/min', 'N/hour', 'N/sec'.")
-        
-        count = int(parts[0])
-        unit = parts[1].lower()
-        
-        if unit in ("s", "sec", "second"):
-            window = 1
-        elif unit in ("m", "min", "minute"):
-            window = 60
-        elif unit in ("h", "hr", "hour"):
-            window = 3600
-        else:
-            raise ValueError(f"Unknown rate unit: {unit}. Use 'sec', 'min', or 'hour'.")
-        
-        return count, window
+            raise ValueError(f"Invalid rate format: {rate}. {_RATE_FORMS}")
+
+        try:
+            count = float(parts[0].strip())
+        except ValueError:
+            raise ValueError(f"Invalid rate format: {rate}. {_RATE_FORMS}") from None
+
+        match = _WINDOW_RE.fullmatch(parts[1].strip().lower())
+        if match is None:
+            raise ValueError(f"Invalid rate format: {rate}. {_RATE_FORMS}")
+        multiplier = float(match.group(1)) if match.group(1) else 1.0
+        unit = match.group(2)
+        if unit not in _UNIT_SECONDS:
+            raise ValueError(f"Unknown rate unit: {unit}. Use 'sec', 'min', 'hour', or 'day'.")
+
+        if not (math.isfinite(count) and count > 0 and multiplier > 0):
+            raise ValueError(f"Invalid rate: {rate}. The count and the window must be positive.")
+
+        window = multiplier * _UNIT_SECONDS[unit]
+        if count.is_integer():
+            return int(count), window
+        return 1, window / count
     
     # --- Task Registration ---
     
@@ -174,26 +349,38 @@ class Cue:
         self,
         name: str,
         *,
-        uses: str | None = None,
+        uses: UsesSpec = None,
         retry: int = 1,
     ):
         """
         Decorator to register a task type.
-        
+
         Args:
             name: Unique task identifier.
-            uses: Service name this task requires.
+            uses: The service this task requires: a name, a list of names
+                  (work waits until every one has room), or a callable that
+                  takes the work and returns a name or a list of names. A
+                  callable is called once per work item, when it is submitted.
             retry: Maximum attempts (reserved for future use).
-        
+
         Example:
             @cue.task("extract", uses="openai")
             def extract(work):
                 return {"text": call_api(work.params["input"])}
+
+            # Draws from both its own limit and its provider's
+            @cue.task("scrape", uses=["firecrawl:scrape", "firecrawl"])
+            def scrape(work): ...
         """
-        # Validate service exists if specified
-        if uses is not None and uses not in self._services:
-            raise ValueError(f"Unknown service: {uses}")
-        
+        if uses is not None and not isinstance(uses, str) and not callable(uses):
+            uses = list(uses)
+
+        # Check fixed names now; names from a callable are checked at submit
+        if not callable(uses) and self._service_default is None:
+            for service_name in _as_names(uses):
+                if service_name not in self._services:
+                    raise ValueError(f"Unknown service: {service_name}")
+
         def decorator(func):
             self._tasks[name] = TaskType(
                 name=name,
@@ -442,6 +629,11 @@ class Cue:
                     remaining.append(work)
                     continue
                 
+                # Held until a set time (submit(..., not_before=))
+                if work.not_before is not None and time.time() < work.not_before:
+                    remaining.append(work)
+                    continue
+                
                 # Check if work is ready (inputs valid)
                 if not self._check_is_ready(work):
                     remaining.append(work)
@@ -453,18 +645,17 @@ class Cue:
                     self._skip_work(work)
                     continue
                 
-                service_name = task_type.service
-                
-                # Check service limits
-                if service_name and not self._can_dispatch(service_name):
+                # Check service limits: every service the work uses needs room
+                now = time.time()
+                if any(self._service_block(name, now) for name in work.services):
                     remaining.append(work)
                     continue
                 
-                # Mark for dispatch and track in service immediately
+                # Mark for dispatch and track in each service immediately
                 # (so subsequent items in same loop see updated counts)
-                if service_name:
-                    self._service_active[service_name].add(work.id)
-                    self._service_requests[service_name].append(time.time())
+                for name in work.services:
+                    self._service_active.setdefault(name, set()).add(work.id)
+                    self._service_requests.setdefault(name, []).append(now)
                 
                 to_dispatch.append(work)
             
@@ -491,8 +682,23 @@ class Cue:
         timed_out = []
         remaining = []
         
+        held_seen: dict[str, float] = {}
+        
         for work in self._queue:
-            pending_time = now - work.created_at
+            # Work held on purpose (not_before, a paused service) is not
+            # stuck; its pending clock restarts when the hold ends.
+            if self._is_held(work, now):
+                held_seen[work.id] = now
+                remaining.append(work)
+                continue
+            
+            started = work.created_at
+            if work.not_before is not None:
+                started = max(started, work.not_before)
+            if work.id in self._held_seen:
+                started = max(started, self._held_seen[work.id])
+                held_seen[work.id] = self._held_seen[work.id]
+            pending_time = now - started
             
             # Check for timeout first
             if self._pending_timeout is not None and pending_time > self._pending_timeout:
@@ -510,6 +716,7 @@ class Cue:
         
         # Update queue
         self._queue = remaining
+        self._held_seen = held_seen
         
         # Fail timed-out work
         for work, pending_time in timed_out:
@@ -549,20 +756,28 @@ class Cue:
         self._stall_warned = False  # Reset stall warning on progress
     
     def _check_stall(self) -> None:
-        """Check for system stall (no progress while work is pending)."""
-        if not self._queue:
-            # No pending work, can't be stalled - reset warning flag for next stall
+        """
+        Check for system stall (no progress while work is pending).
+        
+        Only work that could run counts: work held on purpose (not_before, a
+        paused service) is left alone, and while no other work is pending the
+        clock does not run, so it starts when work begins to wait.
+        """
+        now = time.time()
+        waiting = [work for work in self._queue if not self._is_held(work, now)]
+        if not waiting:
+            # Nothing can be stalled: restart the clock and the warning
+            self._last_progress_at = now
             self._stall_warned = False
             return
         
-        now = time.time()
         seconds_since_progress = now - self._last_progress_at
-        pending_count = len(self._queue)
+        pending_count = len(waiting)
         
         # Check for stall timeout first
         if self._stall_timeout is not None and seconds_since_progress > self._stall_timeout:
-            # Fail all pending work
-            for work in self._queue:
+            # Fail all pending work that is not held
+            for work in waiting:
                 work.state = WorkState.FAILED
                 work.completed_at = now
                 work.error = f"Stall timeout: no progress for {seconds_since_progress:.1f}s (limit: {self._stall_timeout}s)"
@@ -575,7 +790,8 @@ class Cue:
                     except Exception:
                         pass
             
-            self._queue = []
+            failed = {work.id for work in waiting}
+            self._queue = [work for work in self._queue if work.id not in failed]
             return
         
         # Check for stall warning (only once per stall)
@@ -660,22 +876,33 @@ class Cue:
     
     def _can_dispatch(self, service_name: str) -> bool:
         """Check if service limits allow dispatching more work."""
+        return self._service_block(service_name, time.time()) is None
+    
+    def _service_block(self, service_name: str, now: float) -> str | None:
+        """
+        Say why a service cannot take more work now: 'paused', 'concurrency'
+        or 'rate'. None means it has room.
+        """
         service = self._services.get(service_name)
         if service is None:
-            return True
+            return None
+        
+        # Check pause
+        paused_until = service.get("paused_until")
+        if paused_until is not None and now < paused_until:
+            return "paused"
         
         # Check concurrent limit
         concurrent_limit = service.get("concurrent")
         if concurrent_limit is not None:
             active_count = len(self._service_active.get(service_name, set()))
             if active_count >= concurrent_limit:
-                return False
+                return "concurrency"
         
         # Check rate limit
         rate_limit = service.get("rate_limit")
         rate_window = service.get("rate_window")
         if rate_limit is not None and rate_window is not None:
-            now = time.time()
             window_start = now - rate_window
             
             # Clean old timestamps and count recent requests
@@ -684,14 +911,33 @@ class Cue:
             self._service_requests[service_name] = recent
             
             if len(recent) >= rate_limit:
-                return False
+                return "rate"
         
-        return True
+        return None
+    
+    def _is_held(self, work: WorkUnit, now: float) -> bool:
+        """True while work waits on purpose: for not_before, or a paused service."""
+        if work.not_before is not None and now < work.not_before:
+            return True
+        for name in work.services:
+            service = self._services.get(name)
+            if service is None:
+                continue
+            paused_until = service.get("paused_until")
+            if paused_until is not None and now < paused_until:
+                return True
+        return False
+    
+    def _release_services(self, work: WorkUnit) -> None:
+        """Free the slots a work item held in each of its services."""
+        for name in work.services:
+            active = self._service_active.get(name)
+            if active is not None:
+                active.discard(work.id)
     
     async def _execute_work(self, work: WorkUnit) -> None:
         """Execute a single work unit."""
         task_type = self._tasks.get(work.task)
-        service_name = task_type.service if task_type else None
         
         if task_type is None or task_type.handler is None:
             work.state = WorkState.FAILED
@@ -700,9 +946,7 @@ class Cue:
             self._active.pop(work.id, None)
             self._completed[work.id] = work
             self._work_tasks.pop(work.id, None)
-            # Release service slot
-            if service_name and service_name in self._service_active:
-                self._service_active[service_name].discard(work.id)
+            self._release_services(work)
             return
         
         handler = task_type.handler
@@ -756,9 +1000,8 @@ class Cue:
             self._active.pop(work.id, None)
             self._completed[work.id] = work
             self._work_tasks.pop(work.id, None)
-            # Release service slot
-            if service_name and service_name in self._service_active:
-                self._service_active[service_name].discard(work.id)
+            # Release service slots
+            self._release_services(work)
             # Record progress (work finished = progress, whether success or failure)
             self._record_progress()
     
@@ -769,6 +1012,8 @@ class Cue:
         task: str,
         *,
         params: dict[str, Any] | None = None,
+        uses: UsesSpec = None,
+        not_before: float | datetime | None = None,
     ) -> str:
         """
         Submit work to the queue.
@@ -776,14 +1021,27 @@ class Cue:
         Args:
             task: Name of registered task type.
             params: Parameters for the handler.
+            uses: Services for this work item, in place of the task's: a name,
+                  a list of names, or a callable (see task()). An empty list
+                  means no service. None (default) uses the task's.
+            not_before: Do not dispatch before this time: a Unix timestamp (as
+                  from time.time()) or a datetime. Until then the work is not
+                  checked with is_ready, and pending_timeout and stall_timeout
+                  do not count it.
             
         Returns:
             Work unit ID.
             
         Raises:
-            ValueError: If task is not registered.
+            ValueError: If task is not registered, or a service is unknown
+                and service_default() is not set.
+        
+        Example:
+            # Re-queue after a rate limit, without a timer of your own
+            await cue.submit("search", params=work.params, not_before=retry_at)
         """
-        if task not in self._tasks:
+        task_type = self._tasks.get(task)
+        if task_type is None:
             raise ValueError(f"Unknown task: {task}")
         
         work_id = uuid.uuid4().hex[:12]
@@ -793,7 +1051,17 @@ class Cue:
             params=params or {},
             state=WorkState.PENDING,
             created_at=time.time(),
+            not_before=None if not_before is None else _timestamp(not_before, "not_before"),
         )
+        
+        # Resolve services once, so dispatch and diagnostics agree on them
+        spec = task_type.service if uses is None else uses
+        if callable(spec):
+            spec = spec(work)
+        work.services = _as_names(spec)
+        for name in work.services:
+            self._get_or_create_service(name)
+        
         self._queue.append(work)
         return work_id
     
@@ -891,7 +1159,8 @@ class Cue:
         
         Returns a list of dicts with:
         - work: The WorkUnit
-        - reason: Why it's blocked ('not_ready', 'service_full', 'unknown_task')
+        - reason: Why it's blocked ('unknown_task', 'not_before', 'not_ready',
+          'paused', 'service_full')
         - details: Additional context
         
         Example:
@@ -901,35 +1170,48 @@ class Cue:
         blocked = []
         
         for work in self._queue:
-            reason = "unknown"
-            details = ""
+            now = time.time()
             
             # Check task registration
             task_type = self._tasks.get(work.task)
             if task_type is None:
-                reason = "unknown_task"
                 details = f"Task '{work.task}' not registered"
-                blocked.append({"work": work, "reason": reason, "details": details})
+                blocked.append({"work": work, "reason": "unknown_task", "details": details})
+                continue
+            
+            # Check not_before
+            if work.not_before is not None and now < work.not_before:
+                details = f"Held for {work.not_before - now:.1f}s more (not_before)"
+                blocked.append({"work": work, "reason": "not_before", "details": details})
                 continue
             
             # Check is_ready
             if not self._check_is_ready(work):
-                reason = "not_ready"
                 details = f"is_ready returned False for {work.task}(params={work.params})"
-                blocked.append({"work": work, "reason": reason, "details": details})
+                blocked.append({"work": work, "reason": "not_ready", "details": details})
                 continue
             
-            # Check service capacity
-            service_name = task_type.service
-            if service_name and not self._can_dispatch(service_name):
-                reason = "service_full"
-                svc = self._services.get(service_name)
-                if svc:
-                    active = len(self._service_active.get(service_name, set()))
-                    details = f"Service '{service_name}' at capacity ({active}/{svc.concurrent})"
+            # Check each service the work uses
+            for name in work.services:
+                why = self._service_block(name, now)
+                if why is None:
+                    continue
+                service = self._services[name]
+                if why == "paused":
+                    reason = "paused"
+                    details = f"Service '{name}' paused for {service['paused_until'] - now:.1f}s more"
+                elif why == "concurrency":
+                    reason = "service_full"
+                    active = len(self._service_active.get(name, set()))
+                    details = f"Service '{name}' at capacity ({active}/{service['concurrent']} running)"
                 else:
-                    details = f"Service '{service_name}' not configured"
+                    reason = "service_full"
+                    sent = len(self._service_requests.get(name, []))
+                    details = (
+                        f"Service '{name}' at its rate limit "
+                        f"({sent}/{service['rate_limit']} in {service['rate_window']:g}s)"
+                    )
                 blocked.append({"work": work, "reason": reason, "details": details})
-                continue
+                break
         
         return blocked

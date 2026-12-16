@@ -72,6 +72,8 @@ A work unit is a request to perform work:
 | `task` | Task type name (references a registered handler) |
 | `params` | Dict of parameters for the handler |
 | `attempt` | Current attempt number (for retries) |
+| `services` | Services the work uses, resolved at submit |
+| `not_before` | Unix time before which it is not dispatched (optional) |
 
 When a handler runs, it receives a `work` object with these fields.
 
@@ -91,6 +93,15 @@ Rate formats:
 - `"60/min"` → 60 per minute
 - `"1000/hour"` → 1000 per hour
 - `"10/sec"` → 10 per second
+- `"500/day"` → 500 per day
+- `"1/10s"` → 1 per 10 seconds (any unit may carry a multiplier)
+- `"0.5/s"` → a fractional count is spread evenly: one request every 2 seconds
+
+Limits can change while work runs, because the right limit is often learned only from the service's responses:
+
+- `cue.limit(name, rate=, concurrent=)` updates a service in place. Unlike calling `service()` again, it keeps the running work and the recent requests counted.
+- `cue.pause(name, until)` dispatches nothing that uses the service until a time (a `Retry-After`, say). Running work is not affected.
+- `cue.service_default(rate=, concurrent=)` creates services on demand: any name not registered is created with these limits when first used. Without it, an unknown name is an error.
 
 ### Tasks
 
@@ -105,6 +116,8 @@ def extract_text(work):
 ```
 
 The `uses` parameter ties the task to a service for rate limiting. The handler owns all logic—API calls, file operations, error handling.
+
+`uses` may also be a list of services, and the work waits until every one has room; this models nested limits such as an endpoint inside an account (`uses=["firecrawl:scrape", "firecrawl"]`). Or it may be a callable that takes the work and returns a name or a list, for services named by the data (one per host). The callable runs once, at submit, and the result is stored in `work.services`. `submit(..., uses=)` replaces the task's services for one work item.
 
 ### Artifacts and Dependencies
 
@@ -256,10 +269,11 @@ The scheduling loop:
 ```text
 1. Get pending work from in-memory queue
 2. For each work unit:
-   a. Call is_ready(work) → False? Stay pending
-   b. Call is_stale(work) → False? Skip (emit on_skip)
-   c. Check service limits → Exceeded? Wait
-   d. All pass? Call handler
+   a. Before its not_before time? Stay pending
+   b. Call is_ready(work) → False? Stay pending
+   c. Call is_stale(work) → False? Skip (emit on_skip)
+   d. Check every service it uses (paused, concurrency, rate) → Any full? Wait
+   e. All pass? Call handler
 3. On completion: emit on_complete
 4. On failure: emit on_failure
 5. Repeat
@@ -286,9 +300,12 @@ In-memory tracking per service:
 
 - Count active requests (for concurrency limit)
 - Count recent requests (for rate limit)
+- Hold all work while the service is paused
 - Block new work until limits allow
 
-When work completes, release the service slot.
+A request is counted when it is dispatched, before the handler runs, in every service the work uses. When work completes, release its slot in each.
+
+Work held on purpose, by `not_before` or a paused service, is not stuck: `pending_timeout` and `stall_timeout` ignore it, and its pending clock starts when the hold ends. The stall clock runs only while some work is pending and not held.
 
 ---
 
@@ -341,11 +358,14 @@ Now the notification is idempotent—resubmitting won't send duplicates.
 cue = runcue.Cue()                    # Create coordinator
 
 cue.service(name, rate=, concurrent=) # Register service
+cue.service_default(rate=, concurrent=) # Create unknown services on demand
+cue.limit(name, rate=, concurrent=)   # Change a service's limits in place
+cue.pause(name, until)                # Hold a service until a time (None ends it)
 cue.start()                           # Start scheduling loop
 await cue.stop()                      # Graceful shutdown
 
 # Decorators
-@cue.task(name, uses=service)             # Register task handler
+@cue.task(name, uses=service)             # Register task handler (uses: name, list or callable)
 @cue.is_ready                              # Readiness callback
 @cue.is_stale                              # Staleness callback
 @cue.priority                              # Priority callback
@@ -356,6 +376,7 @@ await cue.stop()                      # Graceful shutdown
 
 # Submission
 work_id = await cue.submit(task, params={})
+work_id = await cue.submit(task, params={}, uses=None, not_before=None)
 ```
 
 ### Work Object
@@ -367,6 +388,8 @@ work.id          # Unique ID
 work.task        # Task type name  
 work.params      # Dict of parameters
 work.attempt     # Current attempt (1, 2, 3...)
+work.services    # Services it uses, resolved at submit
+work.not_before  # Unix time before which it is not dispatched, or None
 ```
 
 ### Service Configuration
@@ -378,7 +401,7 @@ cue.service("name",
 )
 ```
 
-Rate formats: `"60/min"`, `"1000/hour"`, `"10/sec"`
+Rate formats: `"60/min"`, `"1000/hour"`, `"10/sec"`, `"500/day"`, `"1/10s"`, `"0.5/s"`
 
 ---
 
@@ -402,6 +425,17 @@ def on_failure(work, error):
 ```
 
 **No built-in retry.** Retry logic varies by use case (backoff strategy, jitter, circuit breakers, max attempts). runcue notifies you of failures; you decide how to handle them.
+
+runcue does give you the means to act on a decision: resubmit with `not_before` instead of keeping a timer, and `pause()` the service when the failure applies to everything that uses it:
+
+```python
+@cue.on_failure
+def on_failure(work, error):
+    retry_at = getattr(error, "retry_at", None)  # Your error type, your rule
+    if retry_at:
+        cue.pause("api", retry_at)
+        asyncio.create_task(cue.submit(work.task, params=work.params, not_before=retry_at))
+```
 
 ---
 

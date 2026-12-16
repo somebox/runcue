@@ -123,6 +123,8 @@ def extract_text(work):
 | `work.task` | Task type name |
 | `work.params` | Parameters you passed to `submit()` |
 | `work.attempt` | Current attempt number (for retries) |
+| `work.services` | Services this work uses, resolved when it was submitted |
+| `work.not_before` | Unix time before which it will not run, or `None` |
 
 ## Quick Example
 
@@ -205,7 +207,52 @@ Services define constraints. They don't execute anything—they're buckets that 
 cue.service("openai", rate="60/min", concurrent=5)   # 60 req/min, 5 parallel
 cue.service("knife", concurrent=1)                    # Serial access only
 cue.service("email", rate="100/hour")                 # Rate limited
+cue.service("free_tier", rate="1/10s")                # One request every 10 s
+cue.service("quota", rate="1000/day")                 # Daily quota
 ```
+
+Rates are `N/unit`, where the unit is `sec`, `min`, `hour` or `day` (or `s`, `m`, `h`, `d`) and may carry a multiplier (`1/10s`, `5/2min`). A fractional count is spread evenly: `0.5/s` is one request every 2 seconds.
+
+A task can draw from several services at once, and wait until every one has room. Use this for nested limits, such as a per-endpoint limit inside a per-account one:
+
+```python
+cue.service("firecrawl", concurrent=2)                # Whole account
+cue.service("firecrawl:scrape", rate="10/min")        # One endpoint
+
+@cue.task("scrape", uses=["firecrawl:scrape", "firecrawl"])
+def scrape(work): ...
+```
+
+### Changing Limits While Work Runs
+
+Limits learned at runtime (from response headers, a 429, or the plan an API reports) can be applied without restarting:
+
+```python
+cue.limit("openai", rate="30/min")              # Keeps running work and recent requests counted
+cue.limit("openai", concurrent=2)               # Running work finishes; no new work until below 2
+
+cue.pause("openai", time.time() + 30)           # Hold every task that uses it (Retry-After)
+cue.pause("openai", None)                       # End a pause early
+
+await cue.submit("extract", params=p, not_before=time.time() + 30)  # Hold one item
+```
+
+Work held by `pause()` or `not_before` is waiting on purpose, so `pending_timeout` and `stall_timeout` do not count the time it is held. `pause()` and `not_before` take a Unix timestamp or a `datetime`. runcue still has no built-in retry: your `on_failure` callback decides whether to resubmit, and `not_before` saves you a timer of your own.
+
+### Services on Demand
+
+When service names come from the data (one per host, say), let runcue create them as they are first used:
+
+```python
+cue.service_default(rate="1/s", concurrent=2)   # Limits for any name not registered
+
+@cue.task("fetch", uses=lambda work: f"host:{urlparse(work.params['url']).hostname}")
+def fetch(work): ...
+
+await cue.submit("fetch", params={"url": url}, uses="host:special")  # Or choose per item
+```
+
+`uses` may be a name, a list of names, or a callable that takes the work and returns either; the callable is called once, when the work is submitted. Without `service_default()`, an unknown name raises `ValueError`.
 
 ### The Two Checks
 
@@ -481,9 +528,12 @@ cue = runcue.Cue(
 
 # Services
 cue.service("name", rate="N/min", concurrent=M)
+cue.service_default(rate="N/s", concurrent=M)    # Optional: create unknown names on demand
+cue.limit("name", rate="N/min", concurrent=M)    # Change limits while work runs
+cue.pause("name", until)                         # Hold a service until a time (None ends it)
 
 # Tasks
-@cue.task("name", uses="service")
+@cue.task("name", uses="service")                # Or a list of names, or a callable
 def handler(work):
     return {"result": ...}
 
@@ -509,6 +559,7 @@ def on_start(work): ...
 
 # Submit work
 work_id = await cue.submit("task", params={...})
+work_id = await cue.submit("task", params={...}, uses="other", not_before=when)
 
 # Lifecycle
 cue.start()        # Start background scheduling
@@ -620,14 +671,16 @@ When work appears stuck, use `debug_blocked()` to understand why:
 # Check what's blocking
 for item in cue.debug_blocked():
     work = item["work"]
-    reason = item["reason"]    # 'not_ready', 'service_full', 'unknown_task'
+    reason = item["reason"]    # 'not_ready', 'service_full', 'paused', 'not_before', 'unknown_task'
     details = item["details"]
     print(f"{work.task}: {reason} - {details}")
 ```
 
 Reasons work might be blocked:
 - **not_ready**: `is_ready` returned `False` - check if input artifacts exist
-- **service_full**: Service at capacity - wait or increase limits
+- **service_full**: Service at its concurrency or rate limit - wait or increase limits
+- **paused**: A service the work uses is paused with `pause()`
+- **not_before**: The work was submitted with a `not_before` time still ahead
 - **unknown_task**: Task handler not registered
 
 ### Preventing Infinite Hangs
@@ -651,6 +704,8 @@ cue = runcue.Cue(stall_warn_after=30, stall_timeout=60)
 The key difference:
 - `pending_timeout` fails work based on how long it's been **queued**
 - `stall_timeout` fails work based on how long since **any work completed**
+
+Neither counts work held on purpose by `pause()` or `not_before`; its clock starts when the hold ends. The stall clock also does not run while nothing is pending. Work waiting for a rate window still counts, so set `stall_timeout` longer than your slowest window (a `N/day` service waits up to a day).
 
 For batch processing (like the mandelbrot example), use `stall_timeout` - work legitimately waits in queue while earlier tiles compute.
 
